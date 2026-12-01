@@ -195,6 +195,7 @@ _MEM = {}           # key -> {"value": ..., "fetched_at": ts}
 LAST_ERROR = {}     # resource -> {"type", "error", "at"} (shown on /api/habous/status)
 LAST_FETCH = {}     # resource -> {"url", "status", "bytes", "elapsed", "tls_verified"}
 _FAIL_UNTIL = {}    # resource -> ts (wait before retrying after a failure)
+NOT_PUBLISHED = set()  # resources the Ministry has not published yet (HTTP 404)
 FAIL_BACKOFF_SEC = 300
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
@@ -265,7 +266,16 @@ def _cached(resource: str, max_age: float, loader, force: bool = False):
     if entry and not force and now_ts - entry["fetched_at"] < max_age:
         return entry["value"], entry["fetched_at"], False
     if not force and _FAIL_UNTIL.get(resource, 0) > now_ts:
+        if resource in NOT_PUBLISHED:
+            return None, None, False
         return (entry["value"], entry["fetched_at"], True) if entry else (None, None, True)
+    if not force and entry is None and _cache_get:
+        try:
+            if _cache_get(f"noor:habous:v2:404:{resource}"):
+                NOT_PUBLISHED.add(resource)
+                return None, None, False
+        except Exception:
+            pass
     with _lock_for(resource):
         e2 = _MEM.get(resource)
         if e2 and not force and time.time() - e2["fetched_at"] < max_age:
@@ -276,6 +286,7 @@ def _cached(resource: str, max_age: float, loader, force: bool = False):
             _MEM[resource] = entry
             _FAIL_UNTIL.pop(resource, None)
             LAST_ERROR.pop(resource, None)
+            NOT_PUBLISHED.discard(resource)
             if _cache_set:
                 try:
                     _cache_set(f"noor:habous:v2:{resource}", json.dumps(entry, ensure_ascii=False, separators=(",", ":")), 40 * 86400)
@@ -288,6 +299,12 @@ def _cached(resource: str, max_age: float, loader, force: bool = False):
             _FAIL_UNTIL[resource] = time.time() + (1800 if isinstance(e, HabousNotPublished) else FAIL_BACKOFF_SEC)
             if isinstance(e, HabousNotPublished):
                 # A month not yet published is a valid answer, not a stale one.
+                NOT_PUBLISHED.add(resource)
+                if _cache_set:
+                    try:
+                        _cache_set(f"noor:habous:v2:404:{resource}", "1", 600)
+                    except Exception:
+                        pass
                 return None, None, False
             return (entry["value"], entry["fetched_at"], True) if entry else (None, None, True)
 
@@ -406,7 +423,7 @@ def _city_code(times: dict, hid: int):
     return None
 
 
-def _row(d: date, t6: list, hij) -> dict:
+def _row(d: date, t6, hij, hijri_official: bool = True) -> dict:
     return {
         "day": d.day,
         "date_iso": d.isoformat(),
@@ -418,7 +435,8 @@ def _row(d: date, t6: list, hij) -> dict:
         "hijri_month_num": hij["month"] if hij else 0,
         "hijri_year": str(hij["year"]) if hij else "",
         "hijri_uncertain": bool(hij and hij["uncertain"]),
-        "timings": dict(zip(PRAYER_KEYS, t6)),
+        "hijri_official": hijri_official,
+        "timings": dict(zip(PRAYER_KEYS, t6)) if t6 else None,
     }
 
 
@@ -460,22 +478,26 @@ def get_month_table(hid: int, today: date, force: bool = False):
 
     stale = bool(hijri_stale)
     loaded = {}
-    days = []
+    days, pending, unreachable = [], set(), set()
     for d in dates:
         ym = (d.year, d.month)
         if ym not in loaded:
             loaded[ym] = load_times(d.year, d.month, today, force)
         times, t_stale = loaded[ym]
-        if not times:
-            continue
-        stale = stale or bool(t_stale)
-        code = _city_code(times, hid)
+        hij = hijri_for(d, months) if months else None
+        code = _city_code(times, hid) if times else None
         rows = times["villes"].get(code) if code else None
-        if not rows or d.day > len(rows):
-            continue
-        days.append(_row(d, rows[d.day - 1], hijri_for(d, months) if months else None))
+        if rows and d.day <= len(rows):
+            stale = stale or bool(t_stale)
+            days.append(_row(d, rows[d.day - 1], hij, bool(months)))
+        elif cur:
+            # The Ministry has not published this Gregorian month yet (or it could not be reached):
+            # keep the official Hijri date; the app fills the times with a labelled approximation.
+            (pending if f"times-{d.year:04d}-{d.month:02d}" in NOT_PUBLISHED else unreachable).add(f"{d.year:04d}-{d.month:02d}")
+            days.append(dict(_row(d, None, hij, True), missing=True))
 
-    if not any(r["date_iso"] == today.isoformat() for r in days):
+    has_today = any(r["date_iso"] == today.isoformat() for r in days)
+    if not has_today or not any(r["timings"] for r in days) and not cur:
         return None
     return {
         "title": title,
@@ -489,4 +511,6 @@ def get_month_table(hid: int, today: date, force: bool = False):
         "fetched_at": max((v["fetched_at"] for k, v in _MEM.items()), default=time.time()),
         "stale": stale,
         "hijri_known": bool(cur),
+        "pending_months": sorted(pending),        # not yet published by the Ministry
+        "unreachable_months": sorted(unreachable),
     }

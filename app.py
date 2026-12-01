@@ -17,7 +17,7 @@ import random
 import sqlite3
 import logging
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -530,28 +530,83 @@ def get_city_month(city_id: str) -> dict:
     city = CITY_BY_ID.get(city_id) or CITY_BY_ID["oujda"]
     today = datetime.now(MOROCCO_TZ).date()
     hid = match_habous_id(city)
-    table = habous_month_table(hid, today) if hid else None
+    try:
+        table = habous_month_table(hid, today) if hid else None
+    except Exception as e:
+        logger.error("habous table failed: %s", e)
+        table = None
+
     if table and table.get("days"):
-        return {
-            "days": [dict(d, approx=False) for d in table["days"]],
-            "title": table["title"],
-            "source": {
-                "name": "habous",
-                "label": "وزارة الأوقاف والشؤون الإسلامية",
-                "approx": False,
-                "url": table.get("source_url", ""),
-                "habous_city": table.get("city_ar", ""),
-                "stale": bool(table.get("stale")),
-                "hijri_known": bool(table.get("hijri_known")),
-                "fetched_at": table.get("fetched_at"),
-            },
-        }
+        missing = [d for d in table["days"] if d.get("missing")]
+        approx_by_date = {}
+        for ym in sorted({d["date_iso"][:7] for d in missing}):
+            for r in fetch_aladhan_month(city["id"], int(ym[:4]), int(ym[5:7])):
+                approx_by_date[r["date_iso"]] = r
+        days = []
+        for d in table["days"]:
+            if not d.get("missing"):
+                days.append(dict(d, approx=False))
+                continue
+            a = approx_by_date.get(d["date_iso"])
+            if a:
+                # Hijri date from the Ministry; only the times are a temporary approximation.
+                days.append({k: v for k, v in dict(d, timings=a["timings"], approx=True).items() if k != "missing"})
+        today_row = next((d for d in days if d["date_iso"] == today.isoformat()), None)
+        if today_row:
+            pending = table.get("pending_months") or []
+            unreachable = table.get("unreachable_months") or []
+            reason = ""
+            if pending:
+                reason = "لم تنشر وزارة الأوقاف بعد جدول مواقيت " + " و".join(
+                    f"شهر {GREG_MONTHS_MA[int(m[5:7])]}" for m in pending)
+            elif unreachable:
+                reason = "تعذّر الوصول إلى جدول مواقيت وزارة الأوقاف لبعض الأيام"
+            return {
+                "days": days,
+                "title": table["title"],
+                "source": {
+                    "name": "habous",
+                    "label": "وزارة الأوقاف والشؤون الإسلامية",
+                    "approx": bool(today_row.get("approx")),          # today's times
+                    "partial": any(d.get("approx") for d in days),   # some days still approximate
+                    "hijri_official": True,
+                    "reason": reason,
+                    "url": table.get("source_url", ""),
+                    "habous_city": table.get("city_ar", ""),
+                    "stale": bool(table.get("stale")),
+                    "hijri_known": bool(table.get("hijri_known")),
+                    "fetched_at": table.get("fetched_at"),
+                },
+            }
+
+    # Fallback: approximate calculation for the current Gregorian month.
     days = fetch_aladhan_month(city["id"], today.year, today.month)
-    reason = "المدينة غير موجودة في لائحة مدن الوزارة" if not hid else "تعذّر الوصول إلى موقع وزارة الأوقاف"
+    months_h = None
+    try:
+        months_h, _ = habous_service.load_hijri()
+    except Exception:
+        months_h = None
+    if months_h:
+        fixed = []
+        for d in days:
+            h = habous_service.hijri_for(date.fromisoformat(d["date_iso"]), months_h)
+            fixed.append(dict(d, hijri_day=str(h["day"]) if h else "",
+                              hijri_month=HIJRI_MONTHS_MA.get(h["month"], "") if h else "",
+                              hijri_month_num=h["month"] if h else 0, hijri_year=str(h["year"]) if h else "",
+                              hijri_uncertain=bool(h and h["uncertain"]), hijri_official=True))
+        days = fixed
+    key = f"times-{today.year:04d}-{today.month:02d}"
+    if not hid:
+        reason = "المدينة غير موجودة في لائحة مدن الوزارة"
+    elif key in habous_service.NOT_PUBLISHED:
+        reason = f"لم تنشر وزارة الأوقاف بعد جدول مواقيت شهر {GREG_MONTHS_MA[today.month]}"
+    else:
+        reason = "تعذّر الوصول إلى موقع وزارة الأوقاف"
     return {
         "days": days,
         "title": f"شهر {GREG_MONTHS_MA[today.month]} {today.year} م (تقريبي)",
-        "source": {"name": "aladhan", "label": "حساب فلكي تقريبي", "approx": True, "reason": reason, "url": ""},
+        "source": {"name": "aladhan", "label": "حساب فلكي تقريبي", "approx": True, "partial": True,
+                   "hijri_official": bool(months_h), "reason": reason, "url": ""},
     }
 
 
@@ -712,7 +767,7 @@ def main_menu_markup(chat_id: int = None):
     return kb
 
 
-APPROX_NOTE = "⚠️ توقيت تقريبي: تعذّر الوصول إلى موقع وزارة الأوقاف، يُرجى التحقق من الجدول الرسمي."
+APPROX_NOTE = "⚠️ مواقيت تقريبية مؤقتاً (جدول وزارة الأوقاف لهذا اليوم غير متاح بعد)، يُرجى التحقق من الجدول الرسمي."
 
 
 def hijri_label(row: dict) -> str:
@@ -733,8 +788,23 @@ def hijri_cell(row: dict) -> str:
 
 def source_line(row: dict) -> str:
     if row.get("approx"):
-        return f"<i>{APPROX_NOTE}</i>"
+        extra = "\nالتاريخ الهجري: وفق إعلان وزارة الأوقاف." if row.get("hijri_official") else ""
+        return f"<i>{APPROX_NOTE}{extra}</i>"
     return "<i>المصدر: الحصة الرسمية لوزارة الأوقاف والشؤون الإسلامية بالمغرب</i>"
+
+
+def month_source_note(month: dict, html: bool = True) -> str:
+    src = month["source"]
+    if src.get("name") == "habous" and not src.get("partial"):
+        txt = "المصدر: الحصة الرسمية لوزارة الأوقاف والشؤون الإسلامية بالمغرب"
+    elif src.get("name") == "habous":
+        txt = (f"المصدر: الحصة الرسمية لوزارة الأوقاف والشؤون الإسلامية بالمغرب. ⚠️ {src.get('reason') or 'بعض الأيام غير متاحة بعد'}؛ "
+               "مواقيت الأيام المعلَّمة بـ * تقريبية مؤقتاً إلى أن تنشرها الوزارة، والتاريخ الهجري من الوزارة.")
+    else:
+        txt = (f"⚠️ {src.get('reason') or 'تعذّر الوصول إلى موقع وزارة الأوقاف'}؛ المواقيت تقريبية"
+               + ("، والتاريخ الهجري وفق إعلان الوزارة" if src.get("hijri_official") else " وكذلك التاريخ الهجري")
+               + "، يُرجى اعتماد الجدول الرسمي.")
+    return f"<i>{txt}</i>" if html else txt
 
 
 def format_today_message(user: dict) -> str:
@@ -747,7 +817,7 @@ def format_today_message(user: dict) -> str:
     t = day_data["timings"]
     _, next_ar, next_t, rem_str = get_next_prayer(t, now)
     hijri_str = f"{day_data['weekday_ar']} {hijri_label(day_data)}"
-    if day_data.get("approx"):
+    if day_data.get("approx") and not day_data.get("hijri_official"):
         hijri_str += " (تقريبي)"
 
     return (
@@ -787,12 +857,12 @@ def format_month_chunk(city_id: str, chunk_idx: int) -> tuple:
     ]
     for d in subset:
         t = d["timings"]
-        mark = " ◀" if d.get("date_iso") == today_iso else ""
+        mark = (" *" if d.get("approx") else "") + (" ◀" if d.get("date_iso") == today_iso else "")
         lines.append(
             f"<b>{hijri_cell(d)} — {d.get('weekday_ar', '')} {d.get('greg_label', '')}{mark}</b>\n"
             f"<code>{t['Fajr']} |{t['Sunrise']} |{t['Dhuhr']} |{t['Asr']} |{t['Maghrib']} |{t['Isha']}</code>"
         )
-    lines.append(source_line({"approx": month["source"]["approx"]}))
+    lines.append(month_source_note(month))
 
     kb = types.InlineKeyboardMarkup(row_width=3)
     kb.add(
@@ -957,7 +1027,7 @@ def shape_ar(text: str) -> str:
 
 def pdf_filename(city: dict, month: dict) -> str:
     d0 = (month.get("days") or [{}])[0]
-    if month["source"]["approx"]:
+    if month["source"].get("name") != "habous" or month["source"].get("partial"):
         return f"Imsakiya_{city['en']}_{d0.get('date_iso', '')[:7]}_approx_A4.pdf"
     return f"Imsakiya_{city['en']}_{d0.get('hijri_year', '')}-{int(d0.get('hijri_month_num') or 0):02d}_A4.pdf"
 
@@ -1003,8 +1073,12 @@ def generate_single_page_a4_pdf(city_id: str) -> bytes:
     # Header Box
     draw.rounded_rectangle([40, 30, W - 40, 135], radius=14, fill=(4, 36, 28), outline=(212, 175, 55), width=3)
     draw.text((W // 2, 62), shape_ar(f"الحصة الشهرية لمواقيت الصلاة — مدينة {city['ar']} ({city['region']})"), fill=(243, 220, 138), font=f_title, anchor="mm")
-    sub = (f"{month['title']} — المصدر: وزارة الأوقاف والشؤون الإسلامية بالمغرب" if not month["source"]["approx"]
-           else f"{month['title']} — توقيت تقريبي، يرجى اعتماد الجدول الرسمي لوزارة الأوقاف")
+    if month["source"].get("name") == "habous" and not month["source"].get("partial"):
+        sub = f"{month['title']} — المصدر: وزارة الأوقاف والشؤون الإسلامية بالمغرب"
+    elif month["source"].get("name") == "habous":
+        sub = f"{month['title']} — المصدر: وزارة الأوقاف (* مواقيت تقريبية مؤقتاً لم تنشرها الوزارة بعد)"
+    else:
+        sub = f"{month['title']} — توقيت تقريبي، يرجى اعتماد الجدول الرسمي لوزارة الأوقاف"
     draw.text((W // 2, 105), shape_ar(sub), fill=(230, 245, 238), font=f_sub, anchor="mm")
 
     # Table Columns (Right-to-Left: اسم اليوم -> الميلادي -> الهجري -> الصلوات)
@@ -1036,7 +1110,7 @@ def generate_single_page_a4_pdf(city_id: str) -> bytes:
         t = d["timings"]
         vals = [
             shape_ar(str(d["weekday_ar"])),
-            shape_ar(str(d.get("greg_label", d["day"]))),
+            shape_ar(str(d.get("greg_label", d["day"])) + (" *" if d.get("approx") and month["source"].get("partial") and month["source"].get("name") == "habous" else "")),
             shape_ar(hijri_cell(d)),
             t["Fajr"],
             t["Sunrise"],
@@ -1063,8 +1137,7 @@ def build_printable_monthly_html(city_id: str) -> str:
     month = get_city_month(city_id)
     days = month["days"]
     hijri_title = month["title"]
-    source_txt = ("المصدر: الحصة الرسمية لوزارة الأوقاف والشؤون الإسلامية بالمغرب" if not month["source"]["approx"]
-                  else "⚠️ توقيت تقريبي — تعذّر الوصول إلى موقع وزارة الأوقاف، يرجى اعتماد الجدول الرسمي")
+    source_txt = month_source_note(month, html=False)
     pdf_name = pdf_filename(city, month)
 
     rows_html = []
@@ -1073,7 +1146,7 @@ def build_printable_monthly_html(city_id: str) -> str:
         rows_html.append(
             f"<tr>"
             f"<td><b>{d['weekday_ar']}</b></td>"
-            f"<td>{d.get('greg_label', d['day'])}</td>"
+            f"<td>{d.get('greg_label', d['day'])}{' *' if d.get('approx') and month['source'].get('name') == 'habous' else ''}</td>"
             f"<td>{hijri_cell(d)}</td>"
             f"<td>{t['Fajr']}</td>"
             f"<td>{t['Sunrise']}</td>"
@@ -2118,7 +2191,7 @@ def pwa_manifest():
 
 @app.route("/sw.js")
 def pwa_sw():
-    sw_js = """const CACHE_NAME = 'noor-maghrib-v19';
+    sw_js = """const CACHE_NAME = 'noor-maghrib-v20';
 const ASSETS = ['/', '/manifest.json', '/icon-192.png', '/api/cities', '/api/content'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE_NAME).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
