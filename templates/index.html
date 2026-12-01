@@ -163,7 +163,7 @@
         </div>
         <div id="sourceNotice" class="hidden mb-2 p-2 rounded-lg bg-rose-900/70 border border-rose-300/50 text-xs text-rose-50 text-center leading-relaxed"></div>
         <div id="printToast" class="hidden mb-2 p-2 rounded-lg bg-emerald-900/90 border border-amber-400/40 text-xs text-amber-200 text-center"></div>
-        <div class="overflow-x-auto max-h-80 overflow-y-auto rounded-xl border border-emerald-800/60">
+        <div id="monthlyTableBox" class="overflow-x-auto max-h-80 overflow-y-auto rounded-xl border border-emerald-800/60">
           <table class="w-full text-center text-xs">
             <thead class="bg-[#04241c] text-amber-300 sticky top-0 z-10 shadow">
               <tr>
@@ -1048,7 +1048,7 @@
       document.getElementById('monthlyTableBody').innerHTML = days.map(d => {
         const isToday = !!todayISO && d.date_iso === todayISO;
         return `
-          <tr class="${isToday ? 'bg-amber-500/20 font-bold text-amber-200' : 'hover:bg-emerald-900/30'}">
+          <tr ${isToday ? 'id="monthlyTodayRow" ' : ''}class="${isToday ? 'bg-amber-500/20 font-bold text-amber-200' : 'hover:bg-emerald-900/30'}">
             <td class="py-1.5 px-1.5 text-amber-200 font-semibold whitespace-nowrap">${d.weekday_ar || ''}</td>
             <td class="py-1.5 px-1 text-white whitespace-nowrap">${d.greg_label || d.day}${approxMark(d)}</td>
             <td class="py-1.5 px-1 text-emerald-200/85 whitespace-nowrap">${hijriCell(d)}</td>
@@ -1061,6 +1061,19 @@
           </tr>
         `;
       }).join('');
+      requestAnimationFrame(scrollMonthlyToToday);
+    }
+
+    // يمرّر الجدول داخل إطاره فقط (دون تحريك الصفحة) ليظهر صف اليوم، مع إبقاء اليوم السابق ظاهراً فوقه.
+    function scrollMonthlyToToday() {
+      const box = document.getElementById('monthlyTableBox');
+      const row = document.getElementById('monthlyTodayRow');
+      if (!box || !row || box.offsetParent === null) return;   // الجدول مخفي: يُعاد عند فتح تبويب المواقيت
+      const head = box.querySelector('thead');
+      const prev = row.previousElementSibling;
+      const offset = row.getBoundingClientRect().top - box.getBoundingClientRect().top
+        - (head ? head.offsetHeight : 0) - (prev ? prev.offsetHeight : 0);
+      box.scrollTop = Math.max(0, box.scrollTop + offset);
     }
 
 
@@ -1944,6 +1957,7 @@
         nav.classList.toggle('tab-active', t === tab);
         nav.classList.toggle('text-emerald-200/70', t !== tab);
       });
+      if (tab === 'prayers') requestAnimationFrame(scrollMonthlyToToday);
     }
 
     initApp();
