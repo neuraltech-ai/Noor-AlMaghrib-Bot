@@ -60,7 +60,10 @@ DB_PATH = os.environ.get("DB_PATH", "/tmp/bot_data.db" if IS_VERCEL else "bot_da
 MOROCCO_TZ = ZoneInfo("Africa/Casablanca")
 
 app = Flask(__name__)
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML") if BOT_TOKEN else None
+# On Vercel the function may be paused as soon as the webhook has answered, so a reply prepared in a
+# background thread would only leave later (e.g. when the next cron request wakes the instance).
+# There, every update is therefore handled inside the request, before answering Telegram.
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=not IS_VERCEL) if BOT_TOKEN else None
 
 BOT_USERNAME = ""
 if bot:
@@ -465,6 +468,17 @@ def fetch_aladhan_month(city_id: str, year: int, month: int) -> list:
     with CACHE_LOCK:
         if key in MONTH_CACHE:
             return MONTH_CACHE[key]
+    rkey = f"noor:aladhan:v1:{city['id']}:{year:04d}-{month:02d}"
+    if USE_REDIS:
+        try:
+            raw = _redis_cmd("GET", rkey)
+            if raw:
+                parsed = json.loads(raw)
+                with CACHE_LOCK:
+                    MONTH_CACHE[key] = parsed
+                return parsed
+        except Exception:
+            pass
 
     url = f"https://api.aladhan.com/v1/calendar/{year}/{month}"
     params = {
@@ -475,7 +489,7 @@ def fetch_aladhan_month(city_id: str, year: int, month: int) -> list:
         "timezonestring": "Africa/Casablanca",
     }
     try:
-        resp = requests.get(url, params=params, timeout=12)
+        resp = requests.get(url, params=params, timeout=(4, 8))
         resp.raise_for_status()
         payload = resp.json()
         raw_days = payload.get("data", [])
@@ -515,6 +529,8 @@ def fetch_aladhan_month(city_id: str, year: int, month: int) -> list:
         if parsed:
             with CACHE_LOCK:
                 MONTH_CACHE[key] = parsed
+            if USE_REDIS:
+                _redis_cmd("SET", rkey, json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), "EX", str(3 * 86400))
         return parsed
     except Exception as e:
         logger.error("Failed to fetch AlAdhan monthly calendar for %s: %s", city_id, e)
